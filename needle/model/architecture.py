@@ -11,6 +11,25 @@ from . import quantize as _quantize
 from .quantize import fake_quant_act
 
 
+# --- needle-timemachine runtime hooks ---
+_TIMEMACHINE_HOOK = None
+
+
+def set_timemachine_hook(hook):
+    """Install a host callback used only by the optional debugger."""
+    global _TIMEMACHINE_HOOK
+    _TIMEMACHINE_HOOK = hook
+
+
+def _tm_emit(op_id, layer, value):
+    hook = _TIMEMACHINE_HOOK
+    if hook is not None:
+        jax.debug.callback(hook, jnp.asarray(op_id, dtype=jnp.int32),
+                           jnp.asarray(layer, dtype=jnp.int32), value,
+                           ordered=True)
+
+
+
 def head_dims(config):
     legacy = (getattr(config, "attn_dim", 0) or config.d_model) // config.num_heads
     qk = getattr(config, "qk_head_dim", 0) or legacy
@@ -216,7 +235,7 @@ class MultiHeadAttention(nn.Module):
     attn_dim: int = 0
 
     @nn.compact
-    def __call__(self, x, mask=None, rope=None, quant=False):
+    def __call__(self, x, mask=None, rope=None, quant=False, trace_layer=None):
         attn_dim = self.attn_dim or self.d_model
         head_dim = attn_dim // self.num_heads
         kv_dim = self.num_kv_heads * head_dim
@@ -226,6 +245,10 @@ class MultiHeadAttention(nn.Module):
         q = nn.Dense(attn_dim, dtype=self.dtype, use_bias=False, kernel_init=default_init(), name="q_proj")(x)
         k = nn.Dense(kv_dim, dtype=self.dtype, use_bias=False, kernel_init=default_init(), name="k_proj")(x)
         v = nn.Dense(kv_dim, dtype=self.dtype, use_bias=False, kernel_init=default_init(), name="v_proj")(x)
+        if trace_layer is not None:
+            _tm_emit(3, trace_layer, q)
+            _tm_emit(4, trace_layer, k)
+            _tm_emit(5, trace_layer, v)
 
         q = q.reshape(B, -1, self.num_heads, head_dim).transpose(0, 2, 1, 3)
         k = k.reshape(B, -1, self.num_kv_heads, head_dim).transpose(0, 2, 1, 3)
@@ -253,6 +276,8 @@ class MultiHeadAttention(nn.Module):
                 implementation=impl,
             )
             out = out.reshape(B, -1, attn_dim)
+            if trace_layer is not None:
+                _tm_emit(6, trace_layer, out)
         else:
             repeats = self.num_heads // self.num_kv_heads
             if repeats > 1:
@@ -261,20 +286,29 @@ class MultiHeadAttention(nn.Module):
 
             scale = jnp.sqrt(jnp.float32(head_dim))
             attn_weights = jnp.matmul(q, k.transpose(0, 1, 3, 2)) / scale
+            if trace_layer is not None:
+                _tm_emit(12, trace_layer, attn_weights)
 
             if mask is not None:
                 attn_weights = jnp.where(mask, attn_weights, jnp.finfo(attn_weights.dtype).min)
 
             attn_weights = nn.softmax(attn_weights, axis=-1)
+            if trace_layer is not None:
+                _tm_emit(13, trace_layer, attn_weights)
 
             out = jnp.matmul(attn_weights, v)
             out = out.transpose(0, 2, 1, 3).reshape(B, -1, attn_dim)
+            if trace_layer is not None:
+                _tm_emit(6, trace_layer, out)
 
         out = out * nn.sigmoid(
             nn.Dense(attn_dim, dtype=self.dtype, use_bias=False,
                      kernel_init=default_init(), name="gate_proj")(x))
         out = _aq(out, quant)
-        return nn.Dense(self.d_model, dtype=self.dtype, use_bias=False, kernel_init=residual_init(self.num_layers), name="out_proj")(out)
+        projected = nn.Dense(self.d_model, dtype=self.dtype, use_bias=False, kernel_init=residual_init(self.num_layers), name="out_proj")(out)
+        if trace_layer is not None:
+            _tm_emit(7, trace_layer, projected)
+        return projected
 
 
 def _walsh_matrix(n):
@@ -289,7 +323,7 @@ class HadamardMLP(nn.Module):
     dtype: jnp.dtype = jnp.bfloat16
 
     @nn.compact
-    def __call__(self, x):
+    def __call__(self, x, trace_layer=None):
         n = 1 << (self.d_model - 1).bit_length()
         H = _walsh_matrix(n).astype(self.dtype)
         d1 = self.param("d1", jinit.ones, (n,)).astype(self.dtype)
@@ -298,8 +332,16 @@ class HadamardMLP(nn.Module):
         pad = n - self.d_model
         z = jnp.pad(x, ((0, 0), (0, 0), (0, pad))) if pad else x
         z = (d1 * z) @ H
-        z = nn.silu(d2 * z) @ H
-        return (d3 * z)[..., : self.d_model]
+        if trace_layer is not None:
+            _tm_emit(14, trace_layer, z)
+        z = nn.silu(d2 * z)
+        if trace_layer is not None:
+            _tm_emit(15, trace_layer, z)
+        z = z @ H
+        z = d3 * z
+        if trace_layer is not None:
+            _tm_emit(16, trace_layer, z)
+        return z[..., : self.d_model]
 
 
 class Block(nn.Module):
@@ -315,7 +357,7 @@ class Block(nn.Module):
         return nn.sigmoid(self.param(name, jinit.zeros, ())).astype(self.dtype)
 
     @nn.compact
-    def __call__(self, x, mask=None, rope=None, quant=False, engram_kv=None, site_flags=None):
+    def __call__(self, x, mask=None, rope=None, quant=False, engram_kv=None, site_flags=None, trace_layer=None):
         if engram_kv is not None:
             ek, ev = engram_kv
             alpha = nn.sigmoid(jnp.einsum("btd,sbtd->sbt", _rms_unit(x), _rms_unit(ek))
@@ -324,17 +366,30 @@ class Block(nn.Module):
                                alpha, ev.astype(jnp.float32)).astype(x.dtype)
 
         skip = x
+        if trace_layer is not None:
+            _tm_emit(1, trace_layer, x)
         x = ZCRMSNorm(dtype=self.dtype)(x)
+        if trace_layer is not None:
+            _tm_emit(2, trace_layer, x)
         x = MultiHeadAttention(self.num_heads, self.num_kv_heads, self.d_model, self.num_layers,
                                self.dtype, self.flash, attn_dim=self.attn_dim,
-                               name="self_attn")(x, mask=mask, rope=rope, quant=quant)
+                               name="self_attn")(x, mask=mask, rope=rope, quant=quant, trace_layer=trace_layer)
         x = ZCRMSNorm(dtype=self.dtype, name="post_attn_norm")(x)
         x = skip + self._gate("attn_gate") * x
+        if trace_layer is not None:
+            _tm_emit(8, trace_layer, x)
 
         skip = x
         x = ZCRMSNorm(dtype=self.dtype, name="pre_hada_norm")(x)
-        x = HadamardMLP(self.d_model, self.dtype, name="hadamard_mlp")(x)
-        return skip + x
+        if trace_layer is not None:
+            _tm_emit(9, trace_layer, x)
+        x = HadamardMLP(self.d_model, self.dtype, name="hadamard_mlp")(x, trace_layer=trace_layer)
+        if trace_layer is not None:
+            _tm_emit(10, trace_layer, x)
+        result = skip + x
+        if trace_layer is not None:
+            _tm_emit(11, trace_layer, result)
+        return result
 
 
 class _ScanBody(nn.Module):
@@ -349,7 +404,7 @@ class _ScanBody(nn.Module):
 
     @nn.compact
     def __call__(self, x, xs, mask, rope, quant, engram_kv):
-        site_flags, hc = xs
+        site_flags, layer_id, hc = xs
         block = Block(
             self.num_heads, self.num_kv_heads, self.d_model, self.num_layers,
             self.dtype, self.flash, attn_dim=self.attn_dim,
@@ -362,7 +417,7 @@ class _ScanBody(nn.Module):
                           + hc["b_pre"] + hc["pre_off"])
         u = jnp.einsum("btn,btnc->btc", hpre, xf).astype(self.dtype)
         y = block(u, mask=mask, rope=rope, quant=quant,
-                  engram_kv=engram_kv, site_flags=site_flags) - u
+                  engram_kv=engram_kv, site_flags=site_flags, trace_layer=layer_id) - u
         hpost = 2 * nn.sigmoid(hc["a_post"] * (nx @ hc["phi_post"].astype(jnp.float32))
                                + hc["b_post"] + hc["post_off"])
         res = nx @ hc["phi_res"].astype(jnp.float32)
@@ -407,6 +462,8 @@ class Stack(nn.Module):
         }
         x = jnp.broadcast_to(x[:, :, None, :], (*x.shape[:2], n, x.shape[-1]))
 
+        layer_ids = jnp.arange(L, dtype=jnp.int32)
+
         ScanBlock = nn.scan(
             nn.remat(_ScanBody) if cfg.remat else _ScanBody,
             variable_axes={"params": 0},
@@ -419,7 +476,7 @@ class Stack(nn.Module):
             cfg.num_heads, cfg.num_kv_heads, cfg.d_model, cfg.num_layers, dt,
             cfg.flash, collect_hidden, attn_dim=cfg.attn_dim,
             name="layers",
-        )(x, (site_flags, hc), mask, rope, quant, engram_kv)
+        )(x, (site_flags, layer_ids, hc), mask, rope, quant, engram_kv)
 
         x = jnp.mean(x, axis=2)
         x = ZCRMSNorm(dtype=dt, name="final_norm")(x)
